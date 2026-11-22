@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import { RedisService } from './redis/redis.service';
 import { sendInternalError } from './services/http_errors';
 import { aiRoutes } from './routes/ai.routes';
+import { aiMentorRoutes } from './routes/ai_mentor.routes';
 import { aiVariantGeneratorRoutes } from './routes/ai_variant_generator.routes';
 
 for (const p of [path.resolve(process.cwd(), '.env'), path.resolve(__dirname, '../.env')]) {
@@ -111,6 +112,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.decorate('db', db);
   app.decorate('redisService', redisService);
   await app.register(aiRoutes, routeOptions);
+  await app.register(aiMentorRoutes, { db });
   await app.register(aiVariantGeneratorRoutes);
 
   return app;
