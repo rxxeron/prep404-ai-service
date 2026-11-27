@@ -3,6 +3,7 @@ import { Pool } from 'pg';
 import { z } from 'zod';
 import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { AiFleetBalancerService } from '../services/ai_fleet_balancer.service';
+import { requireStaffRole } from '../middleware/rbac.middleware';
 import { sendInternalError } from '../services/http_errors';
 
 const BANGLISH_MARKERS = new Set([
@@ -120,15 +121,33 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
   balancer.initialize().catch(() => undefined);
 
   // =========================================================================
-  // 1. LIVE LAB PC FLEET STATUS
+  // 1. LIVE LAB PC FLEET STATUS (P0-4: Public route hides internal node hostnames/URLs; full status requires super_admin)
   // =========================================================================
   app.get('/api/v1/ai/fleet/status', async (_req: FastifyRequest, reply: FastifyReply) => {
     await balancer.initialize();
+    const snap = balancer.getStatusSnapshot() as any;
+    const onlineNodes = Number(snap?.onlineNodes ?? (Array.isArray(snap?.nodes) ? snap.nodes.length : 0));
     return reply.send({
       success: true,
-      fleet: balancer.getStatusSnapshot(),
+      fleet: {
+        online: onlineNodes > 0,
+        onlineNodes,
+        status: onlineNodes > 0 ? 'ready' : 'fallback_cloud',
+      },
     });
   });
+
+  app.get(
+    '/api/v1/management/ai/fleet/status',
+    { preHandler: requireStaffRole(['super_admin']) },
+    async (_req: FastifyRequest, reply: FastifyReply) => {
+      await balancer.initialize();
+      return reply.send({
+        success: true,
+        fleet: balancer.getStatusSnapshot(),
+      });
+    },
+  );
 
   // =========================================================================
   // 2. LIST STUDENT'S CHAT SESSIONS
