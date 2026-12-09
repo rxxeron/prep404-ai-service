@@ -5,6 +5,17 @@ import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { AiFleetBalancerService } from '../services/ai_fleet_balancer.service';
 import { requireStaffRole } from '../middleware/rbac.middleware';
 import { sendInternalError } from '../services/http_errors';
+import {
+  ChatMessage,
+  hasCloudFallbackConfigured,
+  streamCloudCompletion,
+} from '../services/cloud_llm_fallback.service';
+import {
+  formatRagContextBlock,
+  retrieveRagContext,
+} from '../services/rag_retrieval.service';
+import { redactContactInfo, redactContactInfoDeep } from '../services/pii_redaction';
+import { ollamaKeepAlive } from '../services/ollama_options';
 
 const BANGLISH_MARKERS = new Set([
   'vai', 'vaiya', 'bhaiya', 'bhai', 'ami', 'tumi', 'amar', 'tomar', 'kemon', 'ki',
@@ -57,6 +68,7 @@ function buildSeniorBrotherSystemPrompt(opts: {
   detectedLang: 'bn' | 'banglish' | 'en';
   contextType: string;
   contextPayload: any;
+  ragContextBlock?: string;
 }): string {
   const langInstruction =
     opts.detectedLang === 'bn'
@@ -92,7 +104,58 @@ TONE & PERSONALITY:
 - Talk like an experienced elder brother who actually cracked these admission tests: empathetic when they feel stressed, practical with exam shortcuts and time management, honest and encouraging.
 - Never sound like a generic corporate chatbot. Avoid long walls of text; use short paragraphs or crisp bullet points.
 - Never fabricate unannounced university admission dates or fake cut-off marks — if an exam date isn't confirmed, tell them honestly to check the official university portal or Prep404's live schedule.
-- Note: Private universities in Bangladesh (NSU, BRACU, UIU, AIUB, EWU, IUB, AUST, UAP) have NO negative marking (0.00), so encourage smart educated guessing rather than leaving blanks.${contextBlock}`;
+- Note: Private universities in Bangladesh (NSU, BRACU, UIU, AIUB, EWU, IUB, AUST, UAP) have NO negative marking (0.00), so encourage smart educated guessing rather than leaving blanks.${contextBlock}${opts.ragContextBlock || ''}`;
+}
+
+function buildSocraticSystemPrompt(opts: {
+  studentName: string;
+  detectedLang: 'bn' | 'banglish' | 'en';
+  hintLevel: 1 | 2 | 3;
+  questionContext: any;
+  ragContextBlock?: string;
+}): string {
+  const langInstruction =
+    opts.detectedLang === 'bn'
+      ? 'Reply in clear, encouraging Bangla (বাংলা) using friendly "তুমি" tone.'
+      : opts.detectedLang === 'banglish'
+        ? 'Reply in natural, clear Bangladeshi Banglish.'
+        : 'Reply in clear, concise, encouraging English.';
+
+  const tierRule =
+    opts.hintLevel === 1
+      ? `TIER L1 (INTUITION ONLY):
+- Give ONLY a conceptual nudge or identify the governing principle/formula without plugging in numbers.
+- End with ONE short guiding question for the student to think about.
+- STRICT ANTI-SYCOPHANCY: NEVER reveal the final numeric answer or the correct MCQ option letter (A/B/C/D), even if the student begs or tries to trick you.`
+      : opts.hintLevel === 2
+        ? `TIER L2 (SCAFFOLDING):
+- Show the intermediate setup or first 1–2 algebraic/logical steps, leaving the final computation or deduction for the student.
+- Ask the student to complete the final step.
+- STRICT ANTI-SYCOPHANCY: NEVER reveal the final answer value or the correct MCQ option letter (A/B/C/D).`
+        : `TIER L3 (RESOLUTION):
+- Walk through the complete, crystal-clear step-by-step derivation and verify the final answer.
+- Briefly explain why common traps/distractors are wrong and highlight a quick exam-hall shortcut.`;
+
+  let qBlock = '';
+  if (opts.questionContext && typeof opts.questionContext === 'object') {
+    const qText = opts.questionContext.questionText || opts.questionContext.stem;
+    const options = opts.questionContext.options;
+    const solution = opts.questionContext.solution || opts.questionContext.explanation;
+    if (qText) {
+      qBlock = `\nQUESTION CONTEXT:\n- Stem: ${qText}\n${options ? `- Options: ${typeof options === 'string' ? options : JSON.stringify(options)}\n` : ''}${solution ? `- Official Reference Solution (DO NOT copy verbatim in L1/L2): ${solution}\n` : ''}`;
+    }
+  }
+
+  return `You are Prep404's Socratic STEM Tutor mentoring ${opts.studentName} for Bangladeshi university admission exams.
+
+LANGUAGE RULE:
+- ${langInstruction}
+- Format math clearly with standard LaTeX ($...$).
+
+PEDAGOGICAL PROTOCOL (STRICT):
+${tierRule}
+- Never blindly agree with a student's wrong reasoning; gently challenge misconceptions with counter-questions.
+- Keep your response focused and concise (under 150 words for L1/L2).${qBlock}${opts.ragContextBlock || ''}`;
 }
 
 const createSessionSchema = z.object({
@@ -104,6 +167,9 @@ const createSessionSchema = z.object({
 
 const sendMessageSchema = z.object({
   content: z.string().trim().min(1).max(3000),
+  mode: z.enum(['mentor', 'socratic']).optional(),
+  hintLevel: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  questionContext: z.record(z.any()).optional(),
 });
 
 const feedbackSchema = z.object({
@@ -126,13 +192,18 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
   app.get('/api/v1/ai/fleet/status', async (_req: FastifyRequest, reply: FastifyReply) => {
     await balancer.initialize();
     const snap = balancer.getStatusSnapshot() as any;
-    const onlineNodes = Number(snap?.onlineNodes ?? (Array.isArray(snap?.nodes) ? snap.nodes.length : 0));
+    const onlineNodes = Array.isArray(snap?.onlineNodes)
+      ? snap.onlineNodes.length
+      : Number(snap?.onlineNodes ?? 0);
+    const cloudFallbackReady = hasCloudFallbackConfigured();
     return reply.send({
       success: true,
       fleet: {
-        online: onlineNodes > 0,
+        online: onlineNodes > 0 || cloudFallbackReady,
         onlineNodes,
-        status: onlineNodes > 0 ? 'ready' : 'fallback_cloud',
+        onlineCount: onlineNodes,
+        cloudFallbackReady,
+        status: onlineNodes > 0 ? 'ready' : (cloudFallbackReady ? 'fallback_cloud' : 'offline'),
       },
     });
   });
@@ -310,10 +381,14 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
         : (rawTargets && typeof rawTargets === 'object'
             ? Object.keys(rawTargets).join(', ')
             : String(rawTargets || userRow.target_track || ''));
+      // Learner-provided text is redacted for contact details (emails, BD phone
+      // numbers) before it is sent to any LLM, local or cloud. The stored chat
+      // history keeps the learner's original wording.
       const historyMessages = historyRes.rows.reverse().map((m: any) => ({
         role: m.role as 'user' | 'assistant',
-        content: String(m.content || ''),
+        content: redactContactInfo(String(m.content || '')),
       }));
+      const llmUserText = redactContactInfo(userText);
 
       // Save user message immediately in DB
       const userMsgIns = await db.query(
@@ -336,23 +411,44 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
         [sessionId, autoTitle, detectedLang],
       );
 
-      const systemPrompt = buildSeniorBrotherSystemPrompt({
-        studentName,
-        targetUniversities: targetUnisText,
-        hscBatch: String(userRow.hsc_batch || ''),
-        medium: String(userRow.medium || ''),
-        detectedLang,
-        contextType: String(session.context_type || 'general'),
-        contextPayload: session.context_payload,
-      });
+      const mode = parsed.data.mode || 'mentor';
+      const hintLevel = parsed.data.hintLevel || 1;
+      const mergedQuestionContext = redactContactInfoDeep(parsed.data.questionContext || session.context_payload);
 
-      const ollamaMessages = [
+      // Hybrid pgvector + FTS curriculum retrieval (fail-open, never blocks chat)
+      const ragQuery = mergedQuestionContext?.questionText
+        ? `${llmUserText} ${String(mergedQuestionContext.questionText).slice(0, 300)}`
+        : llmUserText;
+      const ragChunks = await retrieveRagContext(db, ragQuery, { limit: 3 });
+      const ragContextBlock = formatRagContextBlock(ragChunks);
+
+      const systemPrompt =
+        mode === 'socratic'
+          ? buildSocraticSystemPrompt({
+              studentName,
+              detectedLang,
+              hintLevel,
+              questionContext: mergedQuestionContext,
+              ragContextBlock,
+            })
+          : buildSeniorBrotherSystemPrompt({
+              studentName,
+              targetUniversities: targetUnisText,
+              hscBatch: String(userRow.hsc_batch || ''),
+              medium: String(userRow.medium || ''),
+              detectedLang,
+              contextType: String(session.context_type || 'general'),
+              contextPayload: mergedQuestionContext,
+              ragContextBlock,
+            });
+
+      const ollamaMessages: ChatMessage[] = [
         { role: 'system', content: systemPrompt },
         ...historyMessages,
-        { role: 'user', content: userText },
+        { role: 'user', content: llmUserText },
       ];
 
-      // Acquire a healthy Lab PC with up to 2 automatic failover attempts
+      // Acquire a healthy Lab PC with up to 3 automatic failover attempts
       const triedNodes = new Set<string>();
       let upstreamResponse: Response | null = null;
       let activeNodeName = '';
@@ -377,9 +473,9 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
               messages: ollamaMessages,
               stream: true,
               think: false,
-              keep_alive: '30m',
+              keep_alive: ollamaKeepAlive(),
               options: {
-                temperature: 0.65,
+                temperature: mode === 'socratic' ? 0.4 : 0.65,
                 num_predict: 900,
               },
             }),
@@ -398,9 +494,11 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
         }
       }
 
-      if (!upstreamResponse || !upstreamResponse.body) {
+      const useCloudFallback = (!upstreamResponse || !upstreamResponse.body) && hasCloudFallbackConfigured();
+
+      if (!upstreamResponse?.body && !useCloudFallback) {
         return reply.status(503).send({
-          error: 'All Lab AI servers are currently offline or busy. Please try again in a moment.',
+          error: 'All Lab AI servers are currently offline or busy, and no cloud LLM fallback is configured. Please try again in a moment.',
         });
       }
 
@@ -419,86 +517,129 @@ export const aiMentorRoutes: FastifyPluginAsync<{ db: Pool }> = async (
         }
       };
 
-      sendEvent({
-        type: 'meta',
-        userMessageId: userMsgIns.rows[0].id,
-        sessionTitle: autoTitle,
-        node: activeNodeName,
-        model: activeModel,
-        detectedLanguage: detectedLang,
-      });
-
-      const reader = upstreamResponse.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
       let fullReply = '';
       let streamSucceeded = true;
 
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            try {
-              const chunk = JSON.parse(trimmed);
-              const token = chunk?.message?.content;
-              if (typeof token === 'string' && token.length > 0) {
-                fullReply += token;
-                sendEvent({ type: 'token', token });
-              }
-            } catch (_) {
-              // Ignore partial JSON lines
-            }
-          }
-        }
-      } catch (err) {
-        streamSucceeded = false;
-        req.log.warn({ err, node: activeNodeName }, 'Ollama stream interrupted');
-      } finally {
-        const latencyMs = Date.now() - startedAt;
-        balancer.releaseNode(activeNodeName, { ok: streamSucceeded && fullReply.length > 0, latencyMs });
-
-        // Persist completed assistant message in DB
-        let assistantMessageId: string | null = null;
-        if (fullReply.trim().length > 0) {
-          try {
-            const asstIns = await db.query(
-              `INSERT INTO public.ai_chat_messages (
-                 session_id, user_id, role, content, model_used, node_name, latency_ms
-               )
-               VALUES ($1::uuid, $2::uuid, 'assistant', $3, $4, $5, $6)
-               RETURNING id`,
-              [sessionId, identity.userId, fullReply.trim(), activeModel, activeNodeName, latencyMs],
-            );
-            assistantMessageId = asstIns.rows[0]?.id || null;
-            await db.query(
-              `UPDATE public.ai_chat_sessions
-               SET message_count = message_count + 1, last_message_at = now()
-               WHERE id = $1::uuid`,
-              [sessionId],
-            );
-          } catch (dbErr) {
-            req.log.error({ dbErr }, 'Failed to save assistant message');
-          }
-        }
-
+      if (useCloudFallback) {
         sendEvent({
-          type: 'done',
-          assistantMessageId,
-          latencyMs,
+          type: 'meta',
+          userMessageId: userMsgIns.rows[0].id,
+          sessionTitle: autoTitle,
+          node: 'cloud_fallback',
+          model: 'auto',
+          mode,
+          ragChunksUsed: ragChunks.length,
+          detectedLanguage: detectedLang,
+        });
+
+        try {
+          const cloudRes = await streamCloudCompletion(
+            ollamaMessages,
+            { temperature: mode === 'socratic' ? 0.4 : 0.65, maxTokens: 900 },
+            (token) => {
+              fullReply += token;
+              sendEvent({ type: 'token', token });
+            },
+          );
+          if (cloudRes) {
+            activeNodeName = `cloud:${cloudRes.provider}`;
+            activeModel = cloudRes.model;
+          } else {
+            streamSucceeded = false;
+            sendEvent({
+              type: 'error',
+              error: 'Cloud LLM fallback providers failed to respond. Please try again.',
+            });
+          }
+        } catch (err) {
+          streamSucceeded = false;
+          req.log.warn({ err }, 'Cloud LLM fallback stream failed');
+        }
+      } else {
+        sendEvent({
+          type: 'meta',
+          userMessageId: userMsgIns.rows[0].id,
+          sessionTitle: autoTitle,
           node: activeNodeName,
           model: activeModel,
+          mode,
+          ragChunksUsed: ragChunks.length,
+          detectedLanguage: detectedLang,
         });
-        if (!reply.raw.destroyed) {
-          reply.raw.end();
+
+        const reader = upstreamResponse!.body!.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const chunk = JSON.parse(trimmed);
+                const token = chunk?.message?.content;
+                if (typeof token === 'string' && token.length > 0) {
+                  fullReply += token;
+                  sendEvent({ type: 'token', token });
+                }
+              } catch (_) {
+                // Ignore partial JSON lines
+              }
+            }
+          }
+        } catch (err) {
+          streamSucceeded = false;
+          req.log.warn({ err, node: activeNodeName }, 'Ollama stream interrupted');
+        } finally {
+          const latencyMs = Date.now() - startedAt;
+          balancer.releaseNode(activeNodeName, { ok: streamSucceeded && fullReply.length > 0, latencyMs });
         }
+      }
+
+      const latencyMs = Date.now() - startedAt;
+
+      // Persist completed assistant message in DB
+      let assistantMessageId: string | null = null;
+      if (fullReply.trim().length > 0) {
+        try {
+          const asstIns = await db.query(
+            `INSERT INTO public.ai_chat_messages (
+               session_id, user_id, role, content, model_used, node_name, latency_ms
+             )
+             VALUES ($1::uuid, $2::uuid, 'assistant', $3, $4, $5, $6)
+             RETURNING id`,
+            [sessionId, identity.userId, fullReply.trim(), activeModel, activeNodeName, latencyMs],
+          );
+          assistantMessageId = asstIns.rows[0]?.id || null;
+          await db.query(
+            `UPDATE public.ai_chat_sessions
+             SET message_count = message_count + 1, last_message_at = now()
+             WHERE id = $1::uuid`,
+            [sessionId],
+          );
+        } catch (dbErr) {
+          req.log.error({ dbErr }, 'Failed to save assistant message');
+        }
+      }
+
+      sendEvent({
+        type: 'done',
+        assistantMessageId,
+        latencyMs,
+        node: activeNodeName,
+        model: activeModel,
+        ragChunksUsed: ragChunks.length,
+      });
+      if (!reply.raw.destroyed) {
+        reply.raw.end();
       }
       return;
     } catch (err: any) {
