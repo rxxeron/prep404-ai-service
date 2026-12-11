@@ -13,6 +13,7 @@ import { sendInternalError } from './services/http_errors';
 import { aiRoutes } from './routes/ai.routes';
 import { aiMentorRoutes } from './routes/ai_mentor.routes';
 import { aiVariantGeneratorRoutes } from './routes/ai_variant_generator.routes';
+import { humanMentorRoutes } from './routes/human_mentor.routes';
 
 for (const p of [path.resolve(process.cwd(), '.env'), path.resolve(__dirname, '../.env')]) {
   if (fs.existsSync(p)) {
@@ -116,6 +117,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(aiRoutes, routeOptions);
   await app.register(aiMentorRoutes, { db });
   await app.register(aiVariantGeneratorRoutes);
+  await app.register(humanMentorRoutes, { db });
 
   return app;
 }
